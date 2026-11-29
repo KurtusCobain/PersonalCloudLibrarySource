@@ -28,6 +28,10 @@ namespace PersonalCloudLibrarySource
             if (string.IsNullOrWhiteSpace(Path.GetDirectoryName(path)))
                 throw new InvalidOperationException("The target path must include a directory.");
             var full = Path.GetFullPath(path);
+            // The persistent cooperative writer-lock namespace is reserved.
+            // An export must never replace another writer's lock object.
+            if (full.EndsWith(".write-lock", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Output path is reserved for a PCLS writer lock.");
             TransferPartialPathPolicy.RequireSafePath(full);
             return full;
         }
@@ -48,6 +52,10 @@ namespace PersonalCloudLibrarySource
             Directory.CreateDirectory(targetDirectory);
             TransferPartialPathPolicy.RequireSafePath(targetDirectory);
             var bytes = content ?? Array.Empty<byte>();
+            // Serialize cooperating fixed-path exports and private writers
+            // using the same lock convention. Never remove the lock file:
+            // another writer may have acquired it after this operation.
+            using (TransferPartialPathPolicy.OpenPrivateRecordWriteLock(path))
             using (var ancestors = TransferPartialPathPolicy.PinPublicationAncestors(targetDirectory))
             {
                 TransferPartialPathPolicy.RequireSafePath(path);
@@ -62,6 +70,9 @@ namespace PersonalCloudLibrarySource
                         TransferPartialPathPolicy.PublishVerifiedHandle(input.SafeFileHandle, temporary, path);
                     }
                     TransferPartialPathPolicy.RequireVacant(temporary);
+                    ancestors.Verify();
+                    using (var result = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
+                        TransferPartialPathPolicy.VerifyRecordStage(result, staged, bytes, System.Threading.CancellationToken.None);
                     return;
                 }
 

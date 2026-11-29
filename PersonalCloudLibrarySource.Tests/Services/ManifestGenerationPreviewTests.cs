@@ -127,6 +127,59 @@ namespace PersonalCloudLibrarySource.Tests.Services
             finally { Directory.Delete(root, true); }
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void SafeWriter_CompetingWriterRefusesBeforeStagingOrBackup(bool existing)
+        {
+            var root = Path.Combine(Path.GetTempPath(), "PCLS-ExportLock-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                var target = Path.Combine(root, "catalog.json");
+                var backup = Path.Combine(root, "backup");
+                var lockPath = target + ".write-lock";
+                if (existing) File.WriteAllText(target, "original");
+                using (var held = new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Assert.Throws<IOException>(() => new SafeFileWriteService().WriteAllText(
+                        target, "replacement", backup, true));
+                    Assert.That(File.Exists(target), Is.EqualTo(existing));
+                    if (existing) Assert.That(File.ReadAllText(target), Is.EqualTo("original"));
+                    Assert.That(Directory.GetFiles(root, "*.tmp"), Is.Empty);
+                    Assert.That(Directory.Exists(backup), Is.False);
+                }
+                new SafeFileWriteService().WriteAllText(target, "replacement", backup, true);
+                Assert.That(File.ReadAllText(target), Is.EqualTo("replacement"));
+                Assert.That(File.Exists(lockPath), Is.True);
+                if (existing)
+                    Assert.That(Directory.GetFiles(backup, "*.bak").Select(File.ReadAllText), Is.EqualTo(new[] { "original" }));
+                else Assert.That(Directory.Exists(backup), Is.False);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        [Test]
+        public void SafeWriter_ReservedLockCannotBeUsedAsExportTarget()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "PCLS-ExportLockTarget-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                var target = Path.Combine(root, "catalog.json");
+                var lockPath = target + ".write-lock";
+                File.WriteAllText(lockPath, "preserve");
+                Assert.Throws<IOException>(() => new SafeFileWriteService().WriteAllText(lockPath, "unexpected"));
+                Assert.That(File.ReadAllText(lockPath), Is.EqualTo("preserve"));
+                Assert.That(Directory.GetFileSystemEntries(root), Has.Length.EqualTo(1));
+                File.WriteAllText(Path.Combine(root, "fixture.nes"), "fixture");
+                Assert.Throws<IOException>(() => new ManifestGenerationService().Generate(
+                    new ManifestGenerationOptions { SourceRoot = root, OutputPath = target, ReportPath = lockPath }));
+                Assert.That(File.Exists(target), Is.False);
+                Assert.That(File.ReadAllText(lockPath), Is.EqualTo("preserve"));
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
         [Test]
         public void SafeWriter_RepeatedUpdatesPreserveEveryBackup()
         {
