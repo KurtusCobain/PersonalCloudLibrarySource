@@ -192,7 +192,11 @@ namespace PersonalCloudLibrarySource
 
         private static bool LaunchPathOverlaps(string path, string destination, string staging)
         {
-            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return false;
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            // Relative paths and unresolved host variables cannot prove
+            // disjointness from a pending destination or staging path.
+            // Defer only while a reservation exists; do not guess a base
+            // directory from the plugin process's current working directory.
             if (!SafeCacheDeletionPolicy.IsFullyRooted(path) || SafeCacheDeletionPolicy.IsUnsupportedWindowsPath(path))
                 return true;
             return Overlaps(path, destination) || Overlaps(path, staging);

@@ -133,6 +133,32 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             Assert.That(clear(restarted, job.GameId, "", ""), Is.True);
         }
 
+        [TestCase("play.exe", "")]
+        [TestCase(@"package\play.exe", "")]
+        [TestCase("{InstallDir}\\play.exe", "")]
+        [TestCase("", "relative-cache")]
+        [TestCase(@"C:play.exe", "")]
+        public void LaunchGateDefersUnresolvedPathsOnlyWhileReservationExists(string action, string folder)
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("package");
+            var other = Guid.NewGuid();
+            var method = typeof(TransferRecoveryJournal).GetMethod("IsClearForGameLaunch",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.That(method, Is.Not.Null);
+            Func<TransferRecoveryJournal, bool> clear = owner =>
+                (bool)method.Invoke(owner, new object[] { other, action, folder });
+            Assert.That(clear(journal), Is.True);
+            journal.Begin(job);
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var evidence = File.ReadAllBytes(marker);
+            Assert.That(clear(journal), Is.False);
+            Assert.That(clear(new TransferRecoveryJournal(records)), Is.False);
+            Assert.That(File.ReadAllBytes(marker), Is.EqualTo(evidence));
+            journal.Complete(job);
+            Assert.That(clear(new TransferRecoveryJournal(records)), Is.True);
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void LaunchGateRefusesMissingOwnedOrCorruptRecordWithoutMutation(bool corrupt)
