@@ -167,6 +167,41 @@ namespace PersonalCloudLibrarySource.Tests.Services
             Assert.That(File.Exists(Path.Combine(root, "generation.pending")), Is.False);
         }
 
+        private object CapacityStore(int payloadBytes, long chainBytes)
+            => Activator.CreateInstance(storeType, new object[] { root, key, null, payloadBytes, chainBytes });
+
+        [TestCase(2)]
+        [TestCase(4)]
+        public void ExplicitCatalogCapacityPreservesLargePayloadAndDefaultReaderRefuses(int megabytes)
+        {
+            var payload = new byte[megabytes * 1024 * 1024];
+            payload[0] = 42;
+            payload[payload.Length - 1] = 17;
+            var store = CapacityStore(payload.Length, 16L * 1024 * 1024);
+            var head = Call(store, "Append", "", payload);
+            Assert.That(Property<byte[]>(head, "Payload"), Is.EqualTo(payload));
+            Assert.That(Property<byte[]>(Call(CapacityStore(payload.Length, 16L * 1024 * 1024), "ReadHead"),
+                "Payload"), Is.EqualTo(payload));
+            Assert.Throws<IOException>(() => Call(Store(), "ReadHead"));
+            Assert.That(File.Exists(Record(1)), Is.True);
+            Assert.That(File.Exists(Path.Combine(root, "generation.pending")), Is.False);
+        }
+
+        [Test]
+        public void AggregateCapacityRefusesAppendBeforeStagingAndNeverDropsHistory()
+        {
+            var store = CapacityStore(128, 512);
+            var first = Call(store, "Append", "", new byte[128]);
+            var original = File.ReadAllBytes(Record(1));
+            var digest = Property<string>(first, "Digest");
+            Assert.Throws<IOException>(() => Call(store, "Append", digest, new byte[128]));
+            Assert.That(File.ReadAllBytes(Record(1)), Is.EqualTo(original));
+            Assert.That(File.Exists(Record(2)), Is.False);
+            Assert.That(File.Exists(Path.Combine(root, "generation.pending")), Is.False);
+            Assert.That(Property<string>(Call(store, "ReadHead"), "Digest"), Is.EqualTo(digest));
+            Assert.Throws<IOException>(() => Call(CapacityStore(128, 256), "ReadHead"));
+        }
+
         [Test]
         public void ExistingWriterLockRefusesCompetingReaderAndWriter()
         {

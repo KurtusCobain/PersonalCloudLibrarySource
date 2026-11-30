@@ -16,7 +16,8 @@ namespace PersonalCloudLibrarySource
     {
         internal const int MaxGenerations = 64;
         internal const int MaxPayloadBytes = 1024 * 1024;
-        private const int MaxEnvelopeBytes = 2 * 1024 * 1024;
+        internal const int MaxSupportedPayloadBytes = 4 * 1024 * 1024;
+        internal const long MaxSupportedChainBytes = 64L * 1024 * 1024;
         private const string LockName = "generation.lock";
         private const string PendingName = "generation.pending";
         private const string Magic = "PCLS-GENERATION-1";
@@ -24,11 +25,30 @@ namespace PersonalCloudLibrarySource
         private readonly string root;
         private readonly string key;
         private readonly Action<string> checkpoint;
+        private readonly int maxPayloadBytes;
+        private readonly int maxEnvelopeBytes;
+        private readonly long maxChainBytes;
 
         // A test-only interruption seam. Production activation is a separate
         // decision and must not supply an external callback.
         public ImmutableRecordGenerationStore(string directory, Guid logicalKey, Action<string> checkpoint)
+            : this(directory, logicalKey, checkpoint, MaxPayloadBytes, MaxSupportedChainBytes)
         {
+        }
+
+        // Explicit per-store capacity, not a change to the wire format.
+        // Larger catalog stores must choose and qualify their own limits.
+        public ImmutableRecordGenerationStore(string directory, Guid logicalKey, Action<string> checkpoint,
+            int maxPayloadBytes, long maxChainBytes)
+        {
+            if (maxPayloadBytes <= 0 || maxPayloadBytes > MaxSupportedPayloadBytes)
+                throw new ArgumentOutOfRangeException(nameof(maxPayloadBytes));
+            if (maxChainBytes < 256 || maxChainBytes > MaxSupportedChainBytes)
+                throw new ArgumentOutOfRangeException(nameof(maxChainBytes));
+            this.maxPayloadBytes = maxPayloadBytes;
+            this.maxChainBytes = maxChainBytes;
+            // Base64 payload plus the bounded canonical ASCII header.
+            maxEnvelopeBytes = ((maxPayloadBytes + 2) / 3) * 4 + 256;
             if (logicalKey == Guid.Empty) throw new ArgumentException("A logical key is required.", nameof(logicalKey));
             if (string.IsNullOrWhiteSpace(directory) || !SafeCacheDeletionPolicy.IsFullyRooted(directory))
                 throw new IOException("An existing absolute private directory is required.");
@@ -57,7 +77,11 @@ namespace PersonalCloudLibrarySource
         // evidence throws. Opening the cooperative lock may create its file.
         public Head ReadHead()
         {
-            using (Acquire()) return ReadChain();
+            using (Acquire())
+            {
+                long totalBytes;
+                return ReadChain(out totalBytes);
+            }
         }
 
         // Compare-and-append against the caller's reviewed head digest;
@@ -66,12 +90,13 @@ namespace PersonalCloudLibrarySource
         {
             if (expectedHeadDigest == null || (expectedHeadDigest.Length != 0 && !IsDigest(expectedHeadDigest)))
                 throw new ArgumentException("An explicit canonical head digest is required.", nameof(expectedHeadDigest));
-            if (payload == null || payload.Length == 0 || payload.Length > MaxPayloadBytes)
+            if (payload == null || payload.Length == 0 || payload.Length > maxPayloadBytes)
                 throw new IOException("Generation payload exceeds its bounds or is empty.");
             var frozen = (byte[])payload.Clone();
             using (Acquire())
             {
-                var previous = ReadChain();
+                long totalBytes;
+                var previous = ReadChain(out totalBytes);
                 if (!string.Equals(previous?.Digest ?? string.Empty, expectedHeadDigest, StringComparison.Ordinal))
                     throw new InvalidOperationException("Generation head changed; reload before appending.");
                 var sequence = (previous?.Sequence ?? 0) + 1;
@@ -79,6 +104,8 @@ namespace PersonalCloudLibrarySource
                     throw new IOException("Generation capacity reached; preserve evidence and review.");
                 var envelope = Encode(sequence, expectedHeadDigest, frozen);
                 var bytes = Utf8.GetBytes(envelope);
+                if (bytes.Length > maxEnvelopeBytes || bytes.Length > maxChainBytes - totalBytes)
+                    throw new IOException("Generation byte capacity reached; preserve evidence and review.");
                 var target = Path.Combine(root, FileName(sequence));
                 var pending = Path.Combine(root, PendingName);
                 TransferPartialPathPolicy.RequireVacant(target);
@@ -89,8 +116,9 @@ namespace PersonalCloudLibrarySource
                 checkpoint?.Invoke("published");
                 using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(target, false))
                     TransferPartialPathPolicy.VerifyRecordStage(stream, identity, bytes, CancellationToken.None);
-                var actual = ReadChain();
-                if (actual == null || actual.Sequence != sequence ||
+                long actualBytes;
+                var actual = ReadChain(out actualBytes);
+                if (actual == null || actual.Sequence != sequence || actualBytes != totalBytes + bytes.Length ||
                     !string.Equals(actual.Digest, Hash(bytes), StringComparison.Ordinal))
                     throw new IOException("Generation publication could not be reconciled.");
                 return actual;
@@ -105,8 +133,9 @@ namespace PersonalCloudLibrarySource
             return TransferPartialPathPolicy.OpenGuardedExclusiveLock(Path.Combine(root, LockName));
         }
 
-        private Head ReadChain()
+        private Head ReadChain(out long totalBytes)
         {
+            totalBytes = 0;
             var names = new List<string>();
             var observed = 0;
             foreach (var path in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.TopDirectoryOnly))
@@ -129,9 +158,13 @@ namespace PersonalCloudLibrarySource
                 var path = Path.Combine(root, names[index]);
                 using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
                 {
-                    var text = TransferPartialPathPolicy.ReadPrivateRecord(stream, MaxEnvelopeBytes);
+                    var length = stream.Length;
+                    if (length <= 0 || length > maxEnvelopeBytes || length > maxChainBytes - totalBytes)
+                        throw new IOException("Generation chain exceeds its byte capacity.");
+                    totalBytes += length;
+                    var text = TransferPartialPathPolicy.ReadPrivateRecord(stream, maxEnvelopeBytes);
                     // The shared reader accepts a UTF-8 BOM; this format does not.
-                    if (Utf8.GetByteCount(text) != stream.Length)
+                    if (Utf8.GetByteCount(text) != length || stream.Length != length)
                         throw new IOException("Generation encoding is not canonical.");
                     head = Decode(text, sequence, head?.Digest ?? string.Empty);
                 }
@@ -149,7 +182,7 @@ namespace PersonalCloudLibrarySource
             byte[] payload;
             try { payload = Convert.FromBase64String(fields[5]); }
             catch (FormatException ex) { throw new IOException("Invalid generation payload encoding.", ex); }
-            if (payload.Length == 0 || payload.Length > MaxPayloadBytes ||
+            if (payload.Length == 0 || payload.Length > maxPayloadBytes ||
                 !string.Equals(Encode(sequence, previous, payload), text, StringComparison.Ordinal))
                 throw new IOException("Generation payload or integrity is invalid.");
             return new Head(sequence, Hash(Utf8.GetBytes(text)), payload);
