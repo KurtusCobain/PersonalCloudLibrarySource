@@ -73,6 +73,64 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             finally { DeleteVerifiedTestRoot(root); }
         }
 
+        [TestCase("replaced")]
+        [TestCase("corrupt")]
+        [TestCase("stage")]
+        public void ChangedReservationAfterAuthorizationRefusesProviderExecution(string change)
+        {
+            var root = CreateVerifiedTestRoot();
+            try
+            {
+                var manager = new CloudTransferManager(1);
+                var executor = new BlockingExecutor(manager);
+                var journalPath = Path.Combine(root, "journal");
+                var destination = Path.Combine(root, "destination");
+                var journal = new TransferRecoveryJournal(journalPath);
+                var changed = false;
+                using (var queue = new TransferQueueService(manager, executor, journal))
+                {
+                    var job = queue.EnqueueLocal(Guid.NewGuid(), "Changed before execution",
+                        Path.Combine(root, "source"), destination, "LocalFolder", false,
+                        executionAuthorized: () =>
+                        {
+                            if (!Directory.Exists(journalPath) || changed) return true;
+                            var markers = Directory.GetFiles(journalPath, "*.pending");
+                            if (markers.Length != 1) return true;
+                            var marker = markers[0];
+                            if (change == "replaced")
+                            {
+                                var displaced = Path.Combine(root, "displaced.pending");
+                                File.Move(marker, displaced);
+                                File.Copy(displaced, marker);
+                            }
+                            else if (change == "corrupt")
+                                File.WriteAllText(marker, "preserve changed evidence");
+                            else
+                                File.WriteAllText(TransferPartialPathPolicy.Create(destination,
+                                    manager.Jobs.Single().Id), "preserve staging");
+                            changed = true;
+                            return true;
+                        });
+                    var completion = queue.GetCompletion(job.Id);
+                    Assert.That(completion.Wait(TimeSpan.FromSeconds(5)), Is.True);
+                    Assert.That(changed, Is.True);
+                    Assert.That(executor.ExecutedJobIds, Is.Empty);
+                    Assert.That(job.RequiresManualRecovery, Is.True);
+                    Assert.That(completion.Result.RequiresManualRecovery, Is.True);
+                    Assert.That(job.CanRetry, Is.False);
+                    Assert.That(Directory.GetFiles(journalPath, "*.pending").Length, Is.EqualTo(1));
+                    Assert.That(new TransferRecoveryJournal(journalPath).IsClearForCatalogPublication(), Is.False);
+                    if (change == "stage")
+                        Assert.That(File.ReadAllText(TransferPartialPathPolicy.Create(destination, job.Id)),
+                            Is.EqualTo("preserve staging"));
+                    if (change == "corrupt")
+                        Assert.That(File.ReadAllText(Directory.GetFiles(journalPath, "*.pending").Single()),
+                            Is.EqualTo("preserve changed evidence"));
+                }
+            }
+            finally { DeleteVerifiedTestRoot(root); }
+        }
+
         [Test]
         public void RetryRetainsAuthorizationAndRefusesDrift()
         {

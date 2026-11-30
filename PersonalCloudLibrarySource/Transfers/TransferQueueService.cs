@@ -428,9 +428,16 @@ namespace PersonalCloudLibrarySource
                     else if (request.Job.CancellationToken.IsCancellationRequested)
                         result = CloudTransferExecutionResult.CancelledResult();
                     else
-                        result = request.IsRclone
-                            ? executor.ExecuteRclone(request.Job.Id, request.Settings)
-                            : executor.ExecuteLocal(request.Job.Id, request.Job.IsDirectory);
+                    {
+                        if (reservationWritten)
+                            recoveryJournal.RequireOwnedReservationForExecution(request.Job);
+                        if (request.Job.CancellationToken.IsCancellationRequested)
+                            result = CloudTransferExecutionResult.CancelledResult();
+                        else
+                            result = request.IsRclone
+                                ? executor.ExecuteRclone(request.Job.Id, request.Settings)
+                                : executor.ExecuteLocal(request.Job.Id, request.Job.IsDirectory);
+                    }
                 }
 
                 if (result == null || (result.Succeeded && result.Cancelled))

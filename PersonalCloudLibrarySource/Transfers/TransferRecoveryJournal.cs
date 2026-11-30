@@ -387,6 +387,33 @@ namespace PersonalCloudLibrarySource
             }
         }
 
+        // The authorization callback can run arbitrary host code after Begin.
+        // Revalidate the exact reservation and staging vacancy immediately
+        // before entering an executor. This is a point-in-time check, not a
+        // lifetime lock against nonparticipating filesystem writers.
+        internal void RequireOwnedReservationForExecution(CloudTransferJob job)
+        {
+            if (job == null) throw new ArgumentNullException(nameof(job));
+            lock (syncRoot)
+            using (Acquire())
+            {
+                OwnedReservation expected;
+                if (job.RequiresManualRecovery || !ownedMarkers.TryGetValue(job.Id, out expected))
+                    throw new IOException("Transfer reservation is not owned or requires recovery.");
+                var path = Marker(job.Id);
+                using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
+                {
+                    var identity = TransferPartialPathPolicy.CapturePrivateFileIdentity(stream.SafeFileHandle);
+                    var existing = ReadRecord(path, stream);
+                    if (!MatchesOwned(expected, identity, existing) || existing.Item1 != job.GameId ||
+                        !string.Equals(existing.Item2, PathBoundary.Normalize(job.Destination), StringComparison.Ordinal))
+                        throw new IOException("Transfer reservation changed before execution.");
+                    TransferPartialPathPolicy.RequireVacant(TransferPartialPathPolicy.Create(existing.Item2, job.Id));
+                    TransferPartialPathPolicy.RequireInspectedFilePath(path, stream.SafeFileHandle);
+                }
+            }
+        }
+
         public void Complete(CloudTransferJob job)
         {
             if (job == null) throw new ArgumentNullException(nameof(job));
