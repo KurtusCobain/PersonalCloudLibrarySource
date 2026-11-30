@@ -438,6 +438,36 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
                 new TransferRecoveryJournal(records).Begin(Job("file.zip")));
         }
 
+        [TestCase("game")]
+        [TestCase("job")]
+        [TestCase("destination")]
+        public void AlteredMarkerRepresentationCannotReleaseOwnedReservation(string field)
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            journal.Begin(job);
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var fields = File.ReadAllText(marker).Split('\n');
+            if (field == "game" || field == "job")
+            {
+                var index = field == "game" ? 1 : 2;
+                var changed = fields[index].ToUpperInvariant();
+                // A randomly generated GUID could contain only decimal digits.
+                // Ensure the fixture is deterministic even in that rare case.
+                if (changed == fields[index])
+                    changed = "A" + fields[index].Substring(1);
+                fields[index] = changed;
+            }
+            else fields[3] = Path.Combine(Path.GetDirectoryName(fields[3]), "FILE.ZIP");
+            var altered = string.Join("\n", fields);
+            File.WriteAllText(marker, altered, new System.Text.UTF8Encoding(false));
+            Assert.That(journal.Inspect().IsComplete, Is.False);
+            Assert.Throws<IOException>(() => journal.Complete(job));
+            Assert.Throws<IOException>(() => journal.Begin(Job("unrelated.zip")));
+            Assert.That(File.ReadAllText(marker), Is.EqualTo(altered));
+            Assert.That(journal.IsClearForCatalogPublication(), Is.False);
+        }
+
         [Test]
         public void ExistingStagingPreventsReleaseAndPreservesContents()
         {

@@ -364,6 +364,14 @@ namespace PersonalCloudLibrarySource
                         stream.Position = 0;
                         TransferPartialPathPolicy.VerifyRecordStage(stream, identity, payload, CancellationToken.None);
                     }
+                    // Reopen and verify the published marker before returning
+                    // authorization to start provider I/O. A replaced or
+                    // unavailable marker is uncertain, not a clean failure.
+                    using (var verified = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
+                    {
+                        TransferPartialPathPolicy.VerifyRecordStage(verified, identity, payload, CancellationToken.None);
+                        TransferPartialPathPolicy.RequireInspectedFilePath(path, verified.SafeFileHandle);
+                    }
                     ownedMarkers.Add(job.Id, new OwnedReservation
                     {
                         Identity = identity, GameId = job.GameId, Destination = destination
@@ -419,7 +427,7 @@ namespace PersonalCloudLibrarySource
         {
             return TransferPartialPathPolicy.SameIdentity(expected.Identity, identity) &&
                 expected.GameId == record.Item1 &&
-                string.Equals(expected.Destination, record.Item2, StringComparison.OrdinalIgnoreCase);
+                string.Equals(expected.Destination, record.Item2, StringComparison.Ordinal);
         }
 
         private void VerifyOwnedReservations()
@@ -504,18 +512,21 @@ namespace PersonalCloudLibrarySource
             if (fields.Length != 4 || fields[0] != "PCLS-TRANSFER-1" ||
                 !Guid.TryParseExact(fields[1], "N", out gameId) || gameId == Guid.Empty ||
                 !Guid.TryParseExact(fields[2], "N", out jobId) || jobId == Guid.Empty ||
-                !string.Equals(Path.GetFileNameWithoutExtension(path), jobId.ToString("N"), StringComparison.OrdinalIgnoreCase))
+                !string.Equals(fields[1], gameId.ToString("N"), StringComparison.Ordinal) ||
+                !string.Equals(fields[2], jobId.ToString("N"), StringComparison.Ordinal) ||
+                !string.Equals(Path.GetFileName(path), jobId.ToString("N") + ".pending", StringComparison.Ordinal))
                 throw new IOException("Transfer recovery record is invalid.");
             if (!SafeCacheDeletionPolicy.IsFullyRooted(fields[3]) ||
                 SafeCacheDeletionPolicy.IsUnsupportedWindowsPath(fields[3]))
                 throw new IOException("Transfer recovery destination is ambiguous.");
             var destination = PathBoundary.Normalize(fields[3]);
-            if (!string.Equals(destination, fields[3], StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(destination, fields[3], StringComparison.Ordinal))
                 throw new IOException("Transfer recovery destination is not canonical.");
             if (inspectDestination) TransferPartialPathPolicy.RequireSafePath(destination);
             var staging = TransferPartialPathPolicy.Create(destination, jobId);
             if (Overlaps(directory, destination) || Overlaps(directory, staging))
                 throw new IOException("Transfer recovery record overlaps journal storage.");
+            TransferPartialPathPolicy.RequireInspectedFilePath(path, stream.SafeFileHandle);
             return Tuple.Create(gameId, destination, jobId);
         }
     }
