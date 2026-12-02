@@ -414,7 +414,7 @@ namespace PersonalCloudLibrarySource
                 {
                     if (recoveryJournal != null)
                     {
-                        recoveryJournal.Begin(request.Job);
+                        recoveryJournal.BeginForHostedExecution(request.Job);
                         reservationWritten = true;
                     }
                     // Reservation creation can block on another journal

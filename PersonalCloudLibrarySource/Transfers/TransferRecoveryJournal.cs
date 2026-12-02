@@ -80,6 +80,8 @@ namespace PersonalCloudLibrarySource
     {
         private const int MaxRecords = 4096;
         private const int MaxRecordBytes = 65536;
+        private const int MaxWitnessBytes = 1024;
+        private readonly Guid sessionId = Guid.NewGuid();
         private static readonly Encoding Encoding = new UTF8Encoding(false, true);
         private readonly string directory;
         private readonly object syncRoot = new object();
@@ -91,6 +93,9 @@ namespace PersonalCloudLibrarySource
             public TransferPartialPathPolicy.FileIdentity Identity;
             public Guid GameId;
             public string Destination;
+            public bool HostedAdmissionTracked;
+            public bool ExecutionAdmissionAttempted;
+            public bool NoExecutionSealed;
         }
 
         private readonly Dictionary<Guid, OwnedReservation> ownedMarkers =
@@ -320,7 +325,13 @@ namespace PersonalCloudLibrarySource
             error is ArgumentException || error is NotSupportedException ||
             error is System.Security.SecurityException;
 
-        public void Begin(CloudTransferJob job)
+        public void Begin(CloudTransferJob job) => BeginCore(job, false);
+
+        // Only the hosted queue participates in the admission tracking
+        // contract. A compatibility caller's Begin is not a witness.
+        internal void BeginForHostedExecution(CloudTransferJob job) => BeginCore(job, true);
+
+        private void BeginCore(CloudTransferJob job, bool hostedAdmissionTracked)
         {
             if (job == null) throw new ArgumentNullException(nameof(job));
             if (job.GameId == Guid.Empty)
@@ -374,7 +385,8 @@ namespace PersonalCloudLibrarySource
                     }
                     ownedMarkers.Add(job.Id, new OwnedReservation
                     {
-                        Identity = identity, GameId = job.GameId, Destination = destination
+                        Identity = identity, GameId = job.GameId, Destination = destination,
+                        HostedAdmissionTracked = hostedAdmissionTracked
                     });
                 }
                 catch (Exception ex)
@@ -398,8 +410,13 @@ namespace PersonalCloudLibrarySource
             using (Acquire())
             {
                 OwnedReservation expected;
-                if (job.RequiresManualRecovery || !ownedMarkers.TryGetValue(job.Id, out expected))
-                    throw new IOException("Transfer reservation is not owned or requires recovery.");
+                if (job.RequiresManualRecovery || !ownedMarkers.TryGetValue(job.Id, out expected) ||
+                    !expected.HostedAdmissionTracked || expected.NoExecutionSealed || expected.ExecutionAdmissionAttempted)
+                    throw new IOException("Transfer reservation cannot admit provider execution.");
+                // Even an unsuccessful admission attempt makes the narrower
+                // no-execution witness unavailable. Never infer nonexecution
+                // from a later error or from a vacant destination.
+                expected.ExecutionAdmissionAttempted = true;
                 var path = Marker(job.Id);
                 using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
                 {
@@ -414,6 +431,119 @@ namespace PersonalCloudLibrarySource
             }
         }
 
+        // Isolated evidence protocol; not yet called by the live queue.
+        // The original hosted journal can seal a terminal pre-admission
+        // reservation. No pathname deletion or release is authorized here.
+        internal void RecordNoExecutionWitness(CloudTransferJob job)
+        {
+            if (job == null) throw new ArgumentNullException(nameof(job));
+            lock (syncRoot)
+            using (Acquire())
+            {
+                OwnedReservation expected;
+                if (!ownedMarkers.TryGetValue(job.Id, out expected) ||
+                    !expected.HostedAdmissionTracked || expected.ExecutionAdmissionAttempted ||
+                    expected.NoExecutionSealed || job.RequiresManualRecovery ||
+                    (job.State != CloudTransferState.Cancelled && job.State != CloudTransferState.Failed))
+                    throw new IOException("No-execution evidence is not established by this journal.");
+                var marker = Marker(job.Id);
+                using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(marker, false))
+                {
+                    var identity = TransferPartialPathPolicy.CapturePrivateFileIdentity(stream.SafeFileHandle);
+                    var record = ReadRecord(marker, stream);
+                    if (!MatchesOwned(expected, identity, record) || record.Item1 != job.GameId ||
+                        !string.Equals(record.Item2, PathBoundary.Normalize(job.Destination), StringComparison.Ordinal))
+                        throw new IOException("Reservation changed before no-execution sealing.");
+                    TransferPartialPathPolicy.RequireVacant(record.Item2);
+                    TransferPartialPathPolicy.RequireVacant(TransferPartialPathPolicy.Create(record.Item2, job.Id));
+
+                    // Do not admit execution or perform ordinary completion
+                    // after even an uncertain witness publication attempt.
+                    expected.NoExecutionSealed = true;
+                    var count = 0;
+                    foreach (var unused in Directory.EnumerateFileSystemEntries(directory, "*.no-execution",
+                        SearchOption.TopDirectoryOnly))
+                        if (++count >= MaxRecords)
+                            throw new IOException("No-execution evidence capacity reached.");
+                    var path = Witness(job.Id);
+                    var temporary = path + ".staging";
+                    var decision = job.State;
+                    var text = WitnessText(record, identity, sessionId, decision);
+                    var bytes = Encoding.GetBytes(text);
+                    TransferPartialPathPolicy.RequireVacant(path);
+                    TransferPartialPathPolicy.RequireVacant(temporary);
+                    var staged = TransferPartialPathPolicy.WriteRecordStage(temporary, bytes);
+                    TransferPartialPathPolicy.CompletePrivateRecordStage(temporary, path, staged, bytes,
+                        CancellationToken.None);
+                    using (var published = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
+                    {
+                        TransferPartialPathPolicy.VerifyRecordStage(published, staged, bytes, CancellationToken.None);
+                        TransferPartialPathPolicy.RequireInspectedFilePath(path, published.SafeFileHandle);
+                    }
+                    TransferPartialPathPolicy.RequireInspectedFilePath(marker, stream.SafeFileHandle);
+                    TransferPartialPathPolicy.RequireVacant(record.Item2);
+                    TransferPartialPathPolicy.RequireVacant(TransferPartialPathPolicy.Create(record.Item2, job.Id));
+                }
+            }
+        }
+
+        // Restart inspection is advisory only. A coherent witness is not
+        // authentication against arbitrary local editors, nor release
+        // authority. The original marker must remain present and unchanged.
+        internal CloudTransferState InspectNoExecutionWitness(Guid jobId)
+        {
+            if (jobId == Guid.Empty || !Directory.Exists(directory))
+                throw new IOException("No-execution evidence is unavailable.");
+            lock (syncRoot)
+            using (Acquire(false))
+            {
+                var marker = Marker(jobId);
+                using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(marker, false))
+                {
+                    var identity = TransferPartialPathPolicy.CapturePrivateFileIdentity(stream.SafeFileHandle);
+                    var record = ReadRecord(marker, stream);
+                    var path = Witness(jobId);
+                    TransferPartialPathPolicy.RequireVacant(path + ".staging");
+                    using (var witness = TransferPartialPathPolicy.OpenPrivateFileForReview(path, false))
+                    {
+                        var text = TransferPartialPathPolicy.ReadPrivateRecord(witness, MaxWitnessBytes);
+                        var fields = text.Split('\n');
+                        Guid session;
+                        CloudTransferState decision;
+                        if (Encoding.GetByteCount(text) != witness.Length || fields.Length != 9 ||
+                            !Guid.TryParseExact(fields[1], "N", out session) || session == Guid.Empty ||
+                            !Enum.TryParse(fields[2], out decision) ||
+                            (decision != CloudTransferState.Cancelled && decision != CloudTransferState.Failed) ||
+                            !string.Equals(text, WitnessText(record, identity, session, decision), StringComparison.Ordinal))
+                            throw new IOException("No-execution witness is malformed or does not bind the current marker.");
+                        TransferPartialPathPolicy.RequireVacant(record.Item2);
+                        TransferPartialPathPolicy.RequireVacant(TransferPartialPathPolicy.Create(record.Item2, jobId));
+                        TransferPartialPathPolicy.RequireInspectedFilePath(marker, stream.SafeFileHandle);
+                        TransferPartialPathPolicy.RequireInspectedFilePath(path, witness.SafeFileHandle);
+                        return decision;
+                    }
+                }
+            }
+        }
+
+        private string Witness(Guid jobId) => Path.Combine(directory, jobId.ToString("N") + ".no-execution");
+
+        private static string WitnessText(Tuple<Guid, string, Guid> record,
+            TransferPartialPathPolicy.FileIdentity identity, Guid session, CloudTransferState decision)
+        {
+            var payload = Encoding.GetBytes("PCLS-TRANSFER-1\n" + record.Item1.ToString("N") +
+                "\n" + record.Item3.ToString("N") + "\n" + record.Item2);
+            string digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                digest = BitConverter.ToString(sha.ComputeHash(payload)).Replace("-", "");
+            return "PCLS-NO-EXECUTION-1\n" + session.ToString("N") + "\n" + decision +
+                "\n" + record.Item1.ToString("N") + "\n" + record.Item3.ToString("N") +
+                "\n" + identity.VolumeSerial.ToString("X16", System.Globalization.CultureInfo.InvariantCulture) +
+                "\n" + identity.IdLow.ToString("X16", System.Globalization.CultureInfo.InvariantCulture) +
+                "\n" + identity.IdHigh.ToString("X16", System.Globalization.CultureInfo.InvariantCulture) +
+                "\n" + digest;
+        }
+
         public void Complete(CloudTransferJob job)
         {
             if (job == null) throw new ArgumentNullException(nameof(job));
@@ -425,8 +555,8 @@ namespace PersonalCloudLibrarySource
                     throw new IOException("A quarantined transfer cannot release its recovery reservation.");
                 var marker = Marker(job.Id);
                 OwnedReservation expected;
-                if (!ownedMarkers.TryGetValue(job.Id, out expected))
-                    throw new IOException("Only the originating journal may complete this reservation.");
+                if (!ownedMarkers.TryGetValue(job.Id, out expected) || expected.NoExecutionSealed)
+                    throw new IOException("Only an unsealed reservation owned by the originating journal may be completed.");
                 using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(marker, true))
                 {
                     if (!TransferPartialPathPolicy.MatchesPrivateFileIdentity(stream.SafeFileHandle, expected.Identity))

@@ -32,6 +32,98 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
                 Path.Combine(root, destination), "LocalFolder");
         }
 
+        private static object RecoveryCall(TransferRecoveryJournal journal, string name, object arg)
+        {
+            var method = typeof(TransferRecoveryJournal).GetMethod(name,
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.That(method, Is.Not.Null);
+            try { return method.Invoke(journal, new[] { arg }); }
+            catch (System.Reflection.TargetInvocationException ex) { throw ex.InnerException; }
+        }
+
+        [Test]
+        public void NoExecutionWitnessIsInspectableAfterRestartButNeverReleasesMarker()
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            RecoveryCall(journal, "BeginForHostedExecution", job);
+            manager.Cancel(job.Id);
+            Assert.That(job.State, Is.EqualTo(CloudTransferState.Cancelled));
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var original = File.ReadAllBytes(marker);
+            RecoveryCall(journal, "RecordNoExecutionWitness", job);
+            var witness = Path.Combine(records, job.Id.ToString("N") + ".no-execution");
+            var evidence = File.ReadAllBytes(witness);
+            var restarted = new TransferRecoveryJournal(records);
+            Assert.That(RecoveryCall(restarted, "InspectNoExecutionWitness", job.Id),
+                Is.EqualTo(CloudTransferState.Cancelled));
+            Assert.Throws<IOException>(() => RecoveryCall(journal, "RequireOwnedReservationForExecution", job));
+            Assert.Throws<IOException>(() => RecoveryCall(journal, "RecordNoExecutionWitness", job));
+            Assert.Throws<IOException>(() => journal.Complete(job));
+            Assert.Throws<IOException>(() => restarted.Complete(job));
+            Assert.That(restarted.IsClearForCatalogPublication(), Is.False);
+            Assert.That(File.ReadAllBytes(marker), Is.EqualTo(original));
+            Assert.That(File.ReadAllBytes(witness), Is.EqualTo(evidence));
+        }
+
+        [TestCase("legacy")]
+        [TestCase("admitted")]
+        [TestCase("nonterminal")]
+        [TestCase("destination")]
+        [TestCase("stage")]
+        [TestCase("foreign-journal")]
+        public void NoExecutionWitnessCannotBeInferredFromUnqualifiedState(string reason)
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            if (reason == "legacy") journal.Begin(job);
+            else RecoveryCall(journal, "BeginForHostedExecution", job);
+            if (reason == "admitted") RecoveryCall(journal, "RequireOwnedReservationForExecution", job);
+            if (reason != "nonterminal") manager.Cancel(job.Id);
+            if (reason == "destination") File.WriteAllText(job.Destination, "preserve");
+            if (reason == "stage")
+                File.WriteAllText(TransferPartialPathPolicy.Create(job.Destination, job.Id), "preserve");
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var original = File.ReadAllBytes(marker);
+            var owner = reason == "foreign-journal" ? new TransferRecoveryJournal(records) : journal;
+            Assert.Throws<IOException>(() => RecoveryCall(owner, "RecordNoExecutionWitness", job));
+            Assert.That(Directory.GetFiles(records, "*.no-execution"), Is.Empty);
+            Assert.That(File.ReadAllBytes(marker), Is.EqualTo(original));
+        }
+
+        [TestCase("marker")]
+        [TestCase("witness")]
+        [TestCase("destination")]
+        [TestCase("stage")]
+        [TestCase("pending-witness")]
+        public void RestartWitnessInspectionRejectsChangedOrIncompleteEvidence(string change)
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            RecoveryCall(journal, "BeginForHostedExecution", job);
+            manager.Cancel(job.Id);
+            RecoveryCall(journal, "RecordNoExecutionWitness", job);
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var witness = Path.Combine(records, job.Id.ToString("N") + ".no-execution");
+            if (change == "marker")
+            {
+                var displaced = Path.Combine(root, "displaced.pending");
+                File.Move(marker, displaced);
+                File.Copy(displaced, marker);
+            }
+            if (change == "witness") File.AppendAllText(witness, "altered");
+            if (change == "destination") File.WriteAllText(job.Destination, "preserve");
+            if (change == "stage")
+                File.WriteAllText(TransferPartialPathPolicy.Create(job.Destination, job.Id), "preserve");
+            if (change == "pending-witness") File.WriteAllText(witness + ".staging", "preserve");
+            var evidence = File.ReadAllBytes(witness);
+            var reopened = new TransferRecoveryJournal(records);
+            Assert.Throws<IOException>(() => RecoveryCall(reopened, "InspectNoExecutionWitness", job.Id));
+            Assert.That(reopened.IsClearForCatalogPublication(), Is.False);
+            Assert.That(File.Exists(marker), Is.True);
+            Assert.That(File.ReadAllBytes(witness), Is.EqualTo(evidence));
+        }
+
         [Test]
         public void QuarantinedJobCannotReleaseItsOwnedReservation()
         {
