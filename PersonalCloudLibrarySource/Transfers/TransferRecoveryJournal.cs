@@ -557,6 +557,9 @@ namespace PersonalCloudLibrarySource
                 OwnedReservation expected;
                 if (!ownedMarkers.TryGetValue(job.Id, out expected) || expected.NoExecutionSealed)
                     throw new IOException("Only an unsealed reservation owned by the originating journal may be completed.");
+                if (expected.HostedAdmissionTracked && (!job.IsTerminal ||
+                    (job.State == CloudTransferState.Completed && !expected.ExecutionAdmissionAttempted)))
+                    throw new IOException("Hosted reservation requires a consistent terminal execution outcome.");
                 using (var stream = TransferPartialPathPolicy.OpenPrivateFileForReview(marker, true))
                 {
                     if (!TransferPartialPathPolicy.MatchesPrivateFileIdentity(stream.SafeFileHandle, expected.Identity))

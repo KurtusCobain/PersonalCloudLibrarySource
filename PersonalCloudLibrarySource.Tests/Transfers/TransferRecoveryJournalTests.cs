@@ -47,7 +47,7 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             var journal = new TransferRecoveryJournal(records);
             var job = Job("file.zip");
             RecoveryCall(journal, "BeginForHostedExecution", job);
-            manager.Cancel(job.Id);
+            manager.Transition(job.Id, CloudTransferState.Cancelled);
             Assert.That(job.State, Is.EqualTo(CloudTransferState.Cancelled));
             var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
             var original = File.ReadAllBytes(marker);
@@ -79,7 +79,7 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             if (reason == "legacy") journal.Begin(job);
             else RecoveryCall(journal, "BeginForHostedExecution", job);
             if (reason == "admitted") RecoveryCall(journal, "RequireOwnedReservationForExecution", job);
-            if (reason != "nonterminal") manager.Cancel(job.Id);
+            if (reason != "nonterminal") manager.Transition(job.Id, CloudTransferState.Cancelled);
             if (reason == "destination") File.WriteAllText(job.Destination, "preserve");
             if (reason == "stage")
                 File.WriteAllText(TransferPartialPathPolicy.Create(job.Destination, job.Id), "preserve");
@@ -101,7 +101,7 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             var journal = new TransferRecoveryJournal(records);
             var job = Job("file.zip");
             RecoveryCall(journal, "BeginForHostedExecution", job);
-            manager.Cancel(job.Id);
+            manager.Transition(job.Id, CloudTransferState.Cancelled);
             RecoveryCall(journal, "RecordNoExecutionWitness", job);
             var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
             var witness = Path.Combine(records, job.Id.ToString("N") + ".no-execution");
@@ -122,6 +122,50 @@ namespace PersonalCloudLibrarySource.Tests.Transfers
             Assert.That(reopened.IsClearForCatalogPublication(), Is.False);
             Assert.That(File.Exists(marker), Is.True);
             Assert.That(File.ReadAllBytes(witness), Is.EqualTo(evidence));
+        }
+
+        [Test]
+        public void HostedReservationCannotCompleteBeforeTerminalOutcome()
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            RecoveryCall(journal, "BeginForHostedExecution", job);
+            var marker = Path.Combine(records, job.Id.ToString("N") + ".pending");
+            var original = File.ReadAllBytes(marker);
+            Assert.Throws<IOException>(() => journal.Complete(job));
+            Assert.That(File.ReadAllBytes(marker), Is.EqualTo(original));
+            manager.Transition(job.Id, CloudTransferState.Failed, "fixture");
+            journal.Complete(job);
+            Assert.That(File.Exists(marker), Is.False);
+        }
+
+        [Test]
+        public void FailedBeforeAdmissionCanSealWitnessButOccupiedWitnessCannotBeOverwritten()
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            RecoveryCall(journal, "BeginForHostedExecution", job);
+            manager.Transition(job.Id, CloudTransferState.Failed, "fixture");
+            var witness = Path.Combine(records, job.Id.ToString("N") + ".no-execution");
+            File.WriteAllText(witness, "unrelated evidence");
+            Assert.Throws<IOException>(() => RecoveryCall(journal, "RecordNoExecutionWitness", job));
+            Assert.That(File.ReadAllText(witness), Is.EqualTo("unrelated evidence"));
+            Assert.Throws<IOException>(() => journal.Complete(job));
+            Assert.Throws<IOException>(() => RecoveryCall(journal, "RequireOwnedReservationForExecution", job));
+            Assert.That(new TransferRecoveryJournal(records).IsClearForCatalogPublication(), Is.False);
+        }
+
+        [Test]
+        public void FailedBeforeAdmissionWitnessRetainsTerminalDecision()
+        {
+            var journal = new TransferRecoveryJournal(records);
+            var job = Job("file.zip");
+            RecoveryCall(journal, "BeginForHostedExecution", job);
+            manager.Transition(job.Id, CloudTransferState.Failed, "fixture");
+            RecoveryCall(journal, "RecordNoExecutionWitness", job);
+            Assert.That(RecoveryCall(new TransferRecoveryJournal(records), "InspectNoExecutionWitness", job.Id),
+                Is.EqualTo(CloudTransferState.Failed));
+            Assert.That(new TransferRecoveryJournal(records).IsClearForCatalogPublication(), Is.False);
         }
 
         [Test]
